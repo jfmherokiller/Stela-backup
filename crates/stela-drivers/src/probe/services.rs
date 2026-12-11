@@ -104,7 +104,9 @@ impl fmt::Display for ServiceError {
 /// it claims, with no other user than the AML its arbitration hands it to.
 /// Each firmware memory mapping is the one AML reaches the same firmware-owned
 /// RAM through: writable, live in every such context for the program, and
-/// never aliased by a Rust reference.
+/// never aliased by a Rust reference. Each BAR [`assign_bar`](Self::assign_bar)
+/// writes lies in a host bridge window of the function's root bus, clear of
+/// every range another decoder, RAM or the firmware holds there.
 pub unsafe trait NativeServices {
     /// Whether legacy probe may still use the raw loader ECAM view for
     /// device writes. A mount that has blocked the complete requester
@@ -131,6 +133,24 @@ pub unsafe trait NativeServices {
 
     /// Map memory BAR `bar` of the function at `address` for its driver.
     fn map_bar(&self, address: Address, bar: Bar) -> Result<Mapping, ServiceError>;
+
+    /// Assign memory BAR `index` of `function`, which the firmware left at
+    /// 0 as `bar` reads, as Linux `pci_assign_unassigned_root_bus_resources`
+    /// does: the mount places it in a free naturally aligned range of a host
+    /// bridge window of the function's root bus, writes it through the
+    /// driver's own configuration owner with memory decode off and reads it
+    /// back. The BAR returned is mapped through [`Self::map_bar`], which
+    /// checks it as it checks any the firmware assigned; memory decode stays
+    /// off for the driver to enable once it is mapped. A mount that assigns
+    /// no BARs refuses, as this default does.
+    fn assign_bar(
+        &self,
+        _function: &mut Function<OwnedConfig>,
+        _index: u8,
+        _bar: Bar,
+    ) -> Result<Bar, ServiceError> {
+        Err(ServiceError::Unavailable)
+    }
 
     /// The mount's reservation of memory BAR `bar` of the function at
     /// `address`, for drivers that map parts of it or route child resources

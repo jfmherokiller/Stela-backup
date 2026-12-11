@@ -216,8 +216,8 @@ impl fmt::Display for PlatformError {
             Self::Refused(why) => f.write_str(why),
             Self::Ps2(error) => error.fmt(f),
             Self::Native(error) => error.fmt(f),
-            // Stela assigns no PCI BARs: one the firmware left at 0 stays
-            // unmapped where Linux would assign it.
+            // A BAR the firmware left at 0 that Stela could not assign
+            // (`NativeServices::assign_bar`) stays unmapped.
             Self::PciBar {
                 index,
                 base: 0,
@@ -225,8 +225,8 @@ impl fmt::Display for PlatformError {
                 error,
             } => write!(
                 f,
-                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware, and Stela assigns \
-                 none yet: {error}"
+                "BAR{index} ({bytes:#x} bytes) left unassigned by the firmware, and Stela could \
+                 not assign it: {error}"
             ),
             Self::PciBar {
                 index,
@@ -4235,9 +4235,10 @@ mod tests {
             format!("{}", bar(0x40_1700_0000)),
             "BAR0 at 0x4017000000 (0x1000 bytes): outside"
         );
-        assert!(
-            format!("{}", bar(0))
-                .starts_with("BAR0 (0x1000 bytes) left unassigned by the firmware")
+        assert_eq!(
+            format!("{}", bar(0)),
+            "BAR0 (0x1000 bytes) left unassigned by the firmware, and Stela could not assign it: \
+             outside"
         );
     }
 }

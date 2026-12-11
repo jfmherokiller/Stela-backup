@@ -261,7 +261,9 @@ mod attach {
             lpss,
             mmio::owned::{CacheAttribute, Mapping, Protection},
             pci::{
-                Bar,
+                Bar, ConfigSpace, Function,
+                owned::OwnedConfig,
+                regs,
                 requester::{FunctionRole, StoppedRequester},
             },
         },
@@ -849,8 +851,24 @@ mod attach {
                 return Err(error);
             }
         };
+        // Lenovo firmware leaves BAR0 of its LPSS I2C hosts at 0, which
+        // Linux assigns. It is assigned and mapped while this owner still
+        // reaches the configuration, so memory decode can follow the map.
+        let assigned = match bars[0] {
+            Some(bar @ Bar::Memory { address: 0, .. }) => {
+                match assign_bar0(services, &mut function, bar, owners) {
+                    Ok(mapping) => Some(mapping),
+                    Err(error) => {
+                        owners.push(Box::new(function));
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
         // SAFETY: the claim keeps this function's Bus Master sealed off, and
-        // sizing its BARs with decode off left it stopped.
+        // sizing its BARs with decode off left it stopped. An assigned BAR0
+        // turned on memory decode alone.
         let requester = match unsafe {
             StoppedRequester::from_stopped_pci(
                 ManuallyDrop::into_inner(function),
@@ -860,16 +878,23 @@ mod attach {
             Ok(requester) => ManuallyDrop::new(requester),
             Err((error, function)) => {
                 owners.push(Box::new(ManuallyDrop::new(function)));
+                if let Some(mapping) = assigned {
+                    owners.push(Box::new(ManuallyDrop::new(mapping)));
+                }
                 return Err(native(ServiceError::Claim(error)));
             }
         };
-        let mapped = match bars[0] {
-            Some(
-                bar @ Bar::Memory {
-                    address: base,
-                    size: bytes,
-                    ..
-                },
+        let mapped = match (assigned, bars[0]) {
+            (Some(mapping), _) => Ok(mapping),
+            (
+                None,
+                Some(
+                    bar @ Bar::Memory {
+                        address: base,
+                        size: bytes,
+                        ..
+                    },
+                ),
             ) => services
                 .map_bar(address, bar)
                 .map_err(|error| PlatformError::PciBar {
@@ -910,6 +935,58 @@ mod attach {
                 let error = failure.error;
                 owners.push(Box::new(failure));
                 Err(PlatformError::LpssAttach(error))
+            }
+        }
+    }
+
+    /// Assign memory BAR0 `bar` of `function`, which the firmware left at
+    /// 0 ([`NativeServices::assign_bar`]), map it, then turn on the memory
+    /// decode the LPSS claim requires, as Linux `pci_enable_device` does
+    /// after assigning it. Bus Master stays sealed off. A mapping made
+    /// before a refusal is kept in `owners`.
+    fn assign_bar0(
+        services: &dyn NativeServices,
+        function: &mut Function<OwnedConfig>,
+        bar: Bar,
+        owners: &mut Vec<Box<dyn core::any::Any>>,
+    ) -> Result<Mapping, PlatformError> {
+        let Bar::Memory { size: bytes, .. } = bar else {
+            return Err(native(ServiceError::Refused("missing memory BAR")));
+        };
+        let refused = |base, error| PlatformError::PciBar {
+            index: 0,
+            base,
+            bytes,
+            error,
+        };
+        let assigned = services
+            .assign_bar(function, 0, bar)
+            .map_err(|error| refused(0, error))?;
+        let Bar::Memory { address: base, .. } = assigned else {
+            return Err(refused(
+                0,
+                ServiceError::Refused("assigned BAR is not memory"),
+            ));
+        };
+        let mapping = services
+            .map_bar(function.address, assigned)
+            .map_err(|error| refused(base, error))?;
+        let config = function.config();
+        let enabled = (|| {
+            let command = config.read16(regs::COMMAND)?;
+            config.write16(regs::COMMAND, command | regs::COMMAND_MEMORY)?;
+            config.read16(regs::COMMAND)
+        })();
+        match enabled {
+            Ok(command) if command != u16::MAX && command & regs::COMMAND_MEMORY != 0 => {
+                Ok(mapping)
+            }
+            enabled => {
+                owners.push(Box::new(ManuallyDrop::new(mapping)));
+                Err(match enabled {
+                    Err(error) => PlatformError::Config(error),
+                    Ok(_) => refused(base, ServiceError::Refused("memory decode did not turn on")),
+                })
             }
         }
     }
