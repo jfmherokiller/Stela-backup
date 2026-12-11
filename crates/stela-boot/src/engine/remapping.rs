@@ -910,6 +910,19 @@ impl Remappers {
         self.roles.borrow().refusal(address, &bridges)
     }
 
+    /// Every function of `segment`'s present topology, with each arrival
+    /// joined, as (address, the function); none without a census of it.
+    pub(super) fn present(&self, segment: u16) -> Option<Vec<(Address, Present)>> {
+        let topology = self.topology.borrow();
+        let (_, present) = topology.iter().find(|(found, _)| *found == segment)?;
+        Some(
+            present
+                .iter()
+                .map(|function| (address(segment, function.rid), *function))
+                .collect(),
+        )
+    }
+
     /// Join the complete adopted subtree and the original bridge's updated
     /// bus numbers before selecting firmware routes or granting native claims.
     pub(super) fn observe_arrivals(

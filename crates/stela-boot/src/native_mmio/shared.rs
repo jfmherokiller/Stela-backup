@@ -815,7 +815,7 @@ impl Source {
             crate::output::arguments(format_args!(
                 "HOST PCI BAR at {address:#x} ({bytes:#x} bytes) on segment {segment} lies in \
                  no memory window its ACPI host bridges declare (windows:{listed}); Stela \
-                 assigns no BARs, so it stays unmapped\n"
+                 moves no BAR the firmware assigned, so it stays unmapped\n"
             ));
             return Err(Error::OutsideResource);
         };
@@ -841,7 +841,85 @@ impl Source {
     }
 }
 
+/// Where a BAR the firmware left unassigned may go on one root bus
+/// ([`Source::bar_space`]), before the PCI functions' own claims are added.
+pub(crate) struct BarSpace {
+    /// The memory windows of the host bridge that decodes the bus, which
+    /// [`Source::claim_bar`] admits a BAR in.
+    pub(crate) windows: Vec<core::ops::RangeInclusive<u64>>,
+    /// What lies taken in them apart from the functions' claims.
+    pub(crate) occupied: Vec<core::ops::RangeInclusive<u64>>,
+    /// The BARs the firmware assigned, with their recorded sizes.
+    pub(crate) firmware_bars: Vec<core::ops::RangeInclusive<u64>>,
+}
+
+/// The processor's interrupt, timer and firmware flash range below 4 GiB
+/// (I/O APIC, HPET, local APIC, boot flash), which no BAR may take
+/// whatever the memory map says.
+const PLATFORM_HIGH: core::ops::RangeInclusive<u64> = 0xfec0_0000..=0xffff_ffff;
+
 impl Source {
+    /// The memory windows of the host bridge that decodes `bus` of
+    /// `segment`, and what in them is taken apart from the PCI functions'
+    /// own BARs and bridge windows: every entry of the firmware memory map
+    /// (RAM and the ranges it reserves alike), the MCFG windows, the local
+    /// APIC page, the platform range below 4 GiB, and the firmware's record
+    /// of the BARs it assigned. Only an untranslated window counts, as the
+    /// placement compares bus and physical addresses as one.
+    pub(crate) fn bar_space(&self, segment: u16, bus: u8) -> Result<BarSpace, Error> {
+        let wire = self.platform.wire();
+        let segment = u32::from(segment);
+        let bridges: Vec<u32> = wire
+            .roots()
+            .iter()
+            .filter(|root| {
+                root.space == 2
+                    && root.segment == segment
+                    && (root.minimum..=root.maximum).contains(&u64::from(bus))
+            })
+            .map(|root| root.bridge)
+            .collect();
+        if bridges.is_empty() {
+            return Err(Error::OutsideResource);
+        }
+        let windows: Vec<_> = wire
+            .roots()
+            .iter()
+            .filter(|root| {
+                root.space == 0
+                    && root.segment == segment
+                    && bridges.contains(&root.bridge)
+                    && root.translation == 0
+                    && root.minimum <= root.maximum
+            })
+            .map(|root| root.minimum..=root.maximum)
+            .collect();
+        let inclusive = |start: u64, end: u64| (start < end).then(|| start..=end - 1);
+        let mut occupied: Vec<_> = wire
+            .memory()
+            .iter()
+            .filter_map(|entry| inclusive(entry.start, entry.end))
+            .collect();
+        occupied.extend(
+            self.configuration_windows()?
+                .iter()
+                .filter_map(|window| inclusive(window.range().start, window.range().end)),
+        );
+        let apic = crate::apic::base_msr() & crate::apic::BASE_ADDRESS;
+        occupied.push(apic..=apic + (PAGE - 1));
+        occupied.push(PLATFORM_HIGH);
+        let firmware_bars = wire
+            .firmware_bars()
+            .iter()
+            .filter_map(|&(start, end)| inclusive(start, end))
+            .collect();
+        Ok(BarSpace {
+            windows,
+            occupied,
+            firmware_bars,
+        })
+    }
+
     /// Whether the final memory map leaves `first..end` to the firmware,
     /// overlapping no RAM the host allocates.
     pub(crate) fn firmware_owned(&self, first: u64, end: u64) -> bool {

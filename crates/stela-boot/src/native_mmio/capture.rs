@@ -20,6 +20,9 @@ use uefi::{
 const MAGIC: u64 = 0x5354_4c4d_4d49_4f31;
 const MAX_ROOTS: usize = 64;
 const MAX_MEMORY: usize = firmware_map::INVENTORY_ENTRIES;
+/// The firmware-assigned memory BARs kept with their sizes; more are left
+/// out, and only bound by their alignment ([`Wire::firmware_bars`]).
+const MAX_FIRMWARE_BARS: usize = 512;
 const TABLE_BYTES: usize = 65536;
 /// Leaf tables in the aperture: 4 KiB mappings for 32 MiB.
 pub(super) const LEAVES: usize = 16;
@@ -46,12 +49,16 @@ pub(crate) struct Wire {
     mcfg_bytes: usize,
     fadt_bytes: usize,
     hpet_bytes: usize,
+    firmware_bar_count: usize,
     roots: [RootWindow; MAX_ROOTS],
     memory: [Memory; MAX_MEMORY],
     madt: [u8; TABLE_BYTES],
     mcfg: [u8; TABLE_BYTES],
     fadt: [u8; TABLE_BYTES],
     hpet: [u8; 56],
+    /// Each memory BAR the firmware's PCI bus driver assigned, as its
+    /// `EFI_PCI_IO_PROTOCOL.GetBarAttributes` gives it: start and end.
+    firmware_bars: [(u64, u64); MAX_FIRMWARE_BARS],
 }
 impl Wire {
     pub(super) fn valid(&self) -> bool {
@@ -62,6 +69,7 @@ impl Wire {
             && self.mcfg_bytes <= TABLE_BYTES
             && self.fadt_bytes <= TABLE_BYTES
             && matches!(self.hpet_bytes, 0 | 56)
+            && self.firmware_bar_count <= MAX_FIRMWARE_BARS
             && matches!(self.levels, 4 | 5)
     }
     pub(crate) fn levels(&self) -> u32 {
@@ -84,6 +92,12 @@ impl Wire {
     }
     pub(super) fn memory(&self) -> &[Memory] {
         &self.memory[..self.memory_count]
+    }
+    /// The memory BARs the firmware assigned, with the sizes it recorded,
+    /// as (start, end). A BAR the firmware's bus driver did not list, such
+    /// as one of a function it hides, is not here.
+    pub(super) fn firmware_bars(&self) -> &[(u64, u64)] {
+        &self.firmware_bars[..self.firmware_bar_count]
     }
     pub(crate) fn table_owned(&self, physical: u64) -> bool {
         physical.is_multiple_of(PAGE)
@@ -305,6 +319,46 @@ impl Prepared {
             }
         }
         drop(tpl);
+        wire.firmware_bar_count = 0;
+        match crate::pci_io::capture() {
+            Ok(census) => {
+                let regions = census
+                    .functions
+                    .into_iter()
+                    .flat_map(|function| function.bars)
+                    .flatten()
+                    .flatten()
+                    // Memory the firmware placed; a BAR it left at 0 has none.
+                    .filter(|region| region.resource_type == 0 && region.host.start != 0);
+                let mut left_out = 0usize;
+                for region in regions {
+                    match wire.firmware_bars.get_mut(wire.firmware_bar_count) {
+                        Some(slot) => {
+                            *slot = (region.host.start, region.host.end);
+                            wire.firmware_bar_count += 1;
+                        }
+                        None => left_out += 1,
+                    }
+                }
+                if left_out != 0 {
+                    crate::output::arguments(format_args!(
+                        "HOST PCI {left_out} firmware BARs past the first {MAX_FIRMWARE_BARS} are \
+                         kept without their sizes, which a BAR assignment then bounds by alignment\n"
+                    ));
+                }
+            }
+            // As the storage handoff refuses it: the pool stays firmware's.
+            Err(crate::pci_io::CaptureFailure::Function(crate::pci_io::Error::Release(status))) => {
+                return Err(refuse!(
+                    "PCI firmware resource buffer release failed: {status}",
+                    status = ?status
+                ));
+            }
+            Err(error) => crate::output::arguments(format_args!(
+                "HOST PCI firmware BAR sizes unavailable ({error}): a BAR assignment bounds \
+                 every assigned BAR by its alignment\n"
+            )),
+        }
         let rsdp = crate::storage::rsdp().ok_or(refuse!("MMIO ACPI root unavailable"))?;
         // SAFETY: the UEFI configuration table points to kept readable
         // firmware tables before EBS. find checks the RSDP and table lengths.

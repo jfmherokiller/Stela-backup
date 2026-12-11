@@ -51,6 +51,9 @@ pub(super) struct Services<'a> {
     /// reserved, with the window: one device's `_CRS` memory rounded to
     /// pages, which only that broker suballocates.
     brokers: core::cell::RefCell<alloc::vec::Vec<(PhysicalSpan, MemoryBroker)>>,
+    /// Each BAR [`NativeServices::assign_bar`] wrote, so the next one placed
+    /// knows its size.
+    assigned: core::cell::RefCell<Vec<core::ops::RangeInclusive<u64>>>,
 }
 
 const PAGE: u64 = 4096;
@@ -137,6 +140,7 @@ impl<'a> Services<'a> {
             tsc_hz,
             usb4_approved,
             brokers: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            assigned: core::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -287,6 +291,143 @@ unsafe impl NativeServices for Services<'_> {
                 Protection::ReadWrite,
             )
             .map_err(ServiceError::Mapping)
+    }
+
+    /// The lowest free range of a window of the host bridge above the
+    /// function's root bus, clear of the claims of every function on the
+    /// segment's census (their BARs, bridge windows and SR-IOV VF BARs) and
+    /// of what [`native_mmio::Source::bar_space`] lists as taken, written
+    /// with memory decode off.
+    fn assign_bar(
+        &self,
+        function: &mut Function<OwnedConfig>,
+        index: u8,
+        bar: Bar,
+    ) -> Result<Bar, ServiceError> {
+        use stela_boot_core::bar_space;
+        use stela_drivers::bus::pci::{ConfigSpace, regs};
+        let address = function.address;
+        let Bar::Memory {
+            address: 0,
+            size,
+            prefetchable,
+            wide,
+        } = bar
+        else {
+            return Err(ServiceError::Refused(
+                "only a memory BAR the firmware left at 0 is assigned",
+            ));
+        };
+        if index > if wide { 4 } else { 5 } {
+            return Err(ServiceError::Refused("no such BAR"));
+        }
+        let present = self
+            .remappers
+            .present(address.segment)
+            .ok_or(ServiceError::Refused(
+                "no PCI census of the segment, so the BAR cannot be placed clear of the others",
+            ))?;
+        // A BAR behind a bridge must lie in the bridge's windows, which
+        // Stela neither reads as free nor widens.
+        if present.iter().any(|(_, function)| {
+            function.bridge.is_some_and(|(secondary, subordinate)| {
+                (secondary..=subordinate).contains(&address.bus)
+            })
+        }) {
+            return Err(ServiceError::Refused(
+                "the function is behind a PCI bridge, whose windows Stela does not widen",
+            ));
+        }
+        let offset = regs::BASE_ADDRESS_0 + 4 * u16::from(index);
+        let config = function.config();
+        let command = config.read16(regs::COMMAND).map_err(ServiceError::Config)?;
+        if command == u16::MAX || command & regs::COMMAND_MEMORY != 0 {
+            return Err(ServiceError::Refused(
+                "the function decodes memory with its BAR at 0",
+            ));
+        }
+        let low = config.read32(offset).map_err(ServiceError::Config)?;
+        let high = if wide {
+            config.read32(offset + 4).map_err(ServiceError::Config)?
+        } else {
+            0
+        };
+        if low & 1 != 0 || low & !0xf != 0 || high != 0 || ((low >> 1) & 3 == 2) != wide {
+            return Err(ServiceError::Refused("the BAR changed since it was sized"));
+        }
+        let space = self
+            .mmio
+            .bar_space(address.segment, address.bus)
+            .map_err(ServiceError::Mapping)?;
+        let mut known = space.firmware_bars;
+        known.extend(self.assigned.borrow().iter().cloned());
+        let mut occupied = space.occupied;
+        for &(other, _) in &present {
+            // The function itself reads through its driver's owner.
+            let claims = if other == address {
+                bar_space::claims(|at| function.config().read32(at).map_err(ServiceError::Config))
+            } else {
+                bar_space::claims(|at| {
+                    self.mmio
+                        .read_firmware_config(other, at, 4)
+                        .map_err(ServiceError::Mapping)
+                })
+            };
+            let claims = claims.map_err(|error| {
+                output::arguments(format_args!(
+                    "HOST PCI BAR{index} of {address} left unassigned: the claims of {other} \
+                     could not be read ({error:?})\n"
+                ));
+                ServiceError::Refused("another function's memory claims could not be read")
+            })?;
+            occupied.extend(
+                claims
+                    .iter()
+                    .filter_map(|claim| bar_space::occupied_by(claim, &known)),
+            );
+        }
+        occupied.extend(known);
+        let base = bar_space::place(&space.windows, &occupied, size, wide).map_err(|refusal| {
+            output::arguments(format_args!(
+                "HOST PCI BAR{index} of {address} ({size:#x} bytes) left unassigned: {refusal} \
+                 ({} windows, {} taken ranges)\n",
+                space.windows.len(),
+                occupied.len()
+            ));
+            ServiceError::Refused("no free host bridge window range for the BAR")
+        })?;
+        let config = function.config();
+        let written = (|| {
+            config.write32(offset, (low & 0xf) | (base as u32 & !0xf))?;
+            if wide {
+                config.write32(offset + 4, (base >> 32) as u32)?;
+            }
+            let observed_low = config.read32(offset)?;
+            let observed_high = if wide { config.read32(offset + 4)? } else { 0 };
+            Ok((u64::from(observed_high) << 32 | u64::from(observed_low & !0xf)) == base)
+        })();
+        if !matches!(written, Ok(true)) {
+            // Back as the firmware left it; decode stayed off throughout.
+            let _ = config.write32(offset, low);
+            if wide {
+                let _ = config.write32(offset + 4, high);
+            }
+            return Err(match written {
+                Err(error) => ServiceError::Config(error),
+                _ => ServiceError::Refused("the BAR did not keep the address assigned to it"),
+            });
+        }
+        self.assigned.borrow_mut().push(base..=base + (size - 1));
+        output::arguments(format_args!(
+            "HOST PCI BAR assigned pci={address} BAR{index} {base:#x} ({size:#x} bytes): the \
+             firmware left it unassigned\n"
+        ));
+        Ok(Bar::Memory {
+            address: base,
+            size,
+            prefetchable,
+            wide,
+        })
     }
 
     fn bar_resource(&self, address: Address, bar: Bar) -> Result<owned::Resource, ServiceError> {
